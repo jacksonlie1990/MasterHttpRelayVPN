@@ -84,5 +84,9 @@
 		"safebrowsing.google.com"
 	],
 	"youtube_via_relay": false,
-	"hosts": {}
+	"hosts": {},
+	"tcp_relay_targets": [],
+	"tcp_relay_max_sessions": 8,
+	"tcp_relay_chunk_bytes": 4194304,
+	"tcp_relay_poll_wait": 15
 }
