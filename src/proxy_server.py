@@ -7,13 +7,14 @@ as JSON to script.google.com fronted through www.google.com).
 """
 
 import asyncio
+import json
 import logging
 import re
 import socket
 import ssl
 import time
 import ipaddress
-from urllib.parse import urlparse
+from urllib.parse import quote as _urlquote, urlparse
 
 try:
     import certifi
@@ -249,6 +250,25 @@ class ProxyServer:
         self._block_hosts  = self._load_host_rules(config.get("block_hosts", []))
         self._bypass_hosts = self._load_host_rules(config.get("bypass_hosts", []))
 
+        # ── TCP-over-HTTP relay for non-HTTP ports (e.g. diafrag tunnel) ──
+        # When SOCKS5/CONNECT targets a configured (host, port) and direct
+        # TCP is blocked, fall back to a polling HTTP tunnel that runs
+        # through the existing Apps Script relay to a small HTTP listener
+        # hosted on the destination side.
+        self._tcp_relay_targets = self._load_tcp_relay_targets(
+            config.get("tcp_relay_targets", []))
+        self._tcp_relay_max_sessions = self._cfg_int(
+            config, "tcp_relay_max_sessions", 8, minimum=1,
+        )
+        self._tcp_relay_sem = asyncio.Semaphore(self._tcp_relay_max_sessions)
+        self._tcp_relay_chunk_bytes = self._cfg_int(
+            config, "tcp_relay_chunk_bytes", 4 * 1024 * 1024,
+            minimum=64 * 1024,
+        )
+        self._tcp_relay_poll_wait = self._cfg_float(
+            config, "tcp_relay_poll_wait", 15.0, minimum=1.0,
+        )
+
         # Route YouTube through the relay when requested; the Google frontend
         # IP can enforce SafeSearch on the SNI-rewrite path.
         if config.get("youtube_via_relay", False):
@@ -355,6 +375,49 @@ class ProxyServer:
 
     def _is_bypassed(self, host: str) -> bool:
         return self._host_matches_rules(host, self._bypass_hosts)
+
+    @staticmethod
+    def _load_tcp_relay_targets(raw) -> list[dict]:
+        """Validate and normalise tcp_relay_targets config entries.
+
+        Each entry must contain match_host, match_port, endpoint_url and
+        auth_key. internal_target defaults to "<match_host>:<match_port>".
+        """
+        out: list[dict] = []
+        for item in raw or []:
+            if not isinstance(item, dict):
+                continue
+            host = str(item.get("match_host", "")).strip().lower().rstrip(".")
+            try:
+                port = int(item.get("match_port", 0))
+            except (TypeError, ValueError):
+                port = 0
+            url = str(item.get("endpoint_url", "")).strip().rstrip("/")
+            auth = str(item.get("auth_key", ""))
+            internal = str(item.get(
+                "internal_target", f"{host}:{port}")).strip()
+            if not host or not (1 <= port <= 65535) or not url or not auth:
+                log.warning("tcp_relay_targets: skipping malformed entry %r", item)
+                continue
+            if not (url.startswith("http://") or url.startswith("https://")):
+                log.warning("tcp_relay_targets: endpoint_url must be http(s): %r",
+                            url)
+                continue
+            out.append({
+                "match_host": host,
+                "match_port": port,
+                "endpoint_url": url,
+                "internal_target": internal,
+                "auth_key": auth,
+            })
+        return out
+
+    def _match_tcp_relay_target(self, host: str, port: int) -> dict | None:
+        h = host.lower().rstrip(".")
+        for cfg in self._tcp_relay_targets:
+            if cfg["match_host"] == h and cfg["match_port"] == port:
+                return cfg
+        return None
 
     @staticmethod
     def _header_value(headers: dict | None, name: str) -> str:
@@ -698,6 +761,15 @@ class ProxyServer:
                 if ok:
                     return
                 self._remember_direct_failure(host, ttl=300)
+                relay_cfg = self._match_tcp_relay_target(host, port)
+                if relay_cfg is not None:
+                    log.warning(
+                        "TCP-over-HTTP relay → %s:%d (direct failed)",
+                        host, port,
+                    )
+                    if await self._do_relay_tcp_tunnel(
+                            host, port, reader, writer, relay_cfg):
+                        return
                 if port not in (80, 443):
                     log.warning("Direct tunnel failed for %s:%d", host, port)
                     return
@@ -706,6 +778,15 @@ class ProxyServer:
                     host, port,
                 )
             else:
+                relay_cfg = self._match_tcp_relay_target(host, port)
+                if relay_cfg is not None:
+                    log.info(
+                        "TCP-over-HTTP relay → %s:%d (direct disabled)",
+                        host, port,
+                    )
+                    if await self._do_relay_tcp_tunnel(
+                            host, port, reader, writer, relay_cfg):
+                        return
                 log.info(
                     "Relay fallback → %s:%d (direct temporarily disabled)",
                     host, port,
@@ -752,6 +833,13 @@ class ProxyServer:
         else:
             # Non-HTTP port (e.g. mtalk:5228 XMPP, IMAP, SMTP, SSH) —
             # payload isn't HTTP, so we can't relay or MITM. Tunnel bytes.
+            relay_cfg = self._match_tcp_relay_target(host, port)
+            if relay_cfg is not None:
+                log.info("TCP-over-HTTP relay → %s:%d (non-HTTP port)",
+                         host, port)
+                if await self._do_relay_tcp_tunnel(
+                        host, port, reader, writer, relay_cfg):
+                    return
             log.info("Direct tunnel → %s:%d (non-HTTP port)", host, port)
             ok = await self._do_direct_tunnel(host, port, reader, writer)
             if not ok:
@@ -992,6 +1080,170 @@ class ProxyServer:
             pipe(r_remote, writer, f"{host}→client"),
         )
         return True
+
+    # ── TCP-over-HTTP relay tunnel ────────────────────────────────
+    # Used for non-HTTP destinations (e.g. diafrag tunnel on port 7777)
+    # when direct TCP is DPI-blocked. Tunnels raw bytes through the
+    # existing Apps Script relay to a small HTTP listener on the
+    # destination side (see diafrag's --tunnel-http-port).
+
+    async def _tunnel_call(self, cfg: dict, path: str, body: bytes,
+                           extra_headers: dict | None = None
+                           ) -> tuple[int, dict, bytes]:
+        """POST {endpoint_url}{path} via the Apps Script relay."""
+        url = f"{cfg['endpoint_url']}{path}"
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "X-Tunnel-Auth": cfg["auth_key"],
+        }
+        if extra_headers:
+            headers.update(extra_headers)
+        raw = await self.fronter.relay("POST", url, headers, body)
+        return self.fronter._split_raw_response(raw)
+
+    async def _tunnel_open(self, cfg: dict) -> str | None:
+        try:
+            payload = json.dumps({
+                "target": cfg["internal_target"],
+                "auth": cfg["auth_key"],
+            }).encode("utf-8")
+            status, _, body = await self._tunnel_call(
+                cfg, "/open", payload,
+                {"Content-Type": "application/json"},
+            )
+            if status != 200:
+                log.error("TCP-relay open failed: status=%d body=%r",
+                          status, body[:200])
+                return None
+            data = json.loads(body.decode("utf-8", errors="replace") or "{}")
+            sid = data.get("sid")
+            if not isinstance(sid, str) or not sid:
+                log.error("TCP-relay open: bad response %r", body[:200])
+                return None
+            return sid
+        except Exception as e:
+            log.error("TCP-relay open exception: %s", e)
+            return None
+
+    async def _tunnel_close(self, cfg: dict, sid: str) -> None:
+        try:
+            await self._tunnel_call(
+                cfg, f"/close/{_urlquote(sid, safe='')}", b"",
+            )
+        except Exception:
+            pass
+
+    async def _do_relay_tcp_tunnel(self, host: str, port: int,
+                                   reader: asyncio.StreamReader,
+                                   writer: asyncio.StreamWriter,
+                                   cfg: dict) -> bool:
+        """Polling HTTP tunnel: SOCKS5 client ↔ relay ↔ remote HTTP listener.
+
+        Returns True once we've taken over the connection (caller must not
+        write further). Returns False only if /open failed before any bytes
+        were exchanged so the caller may attempt another fallback.
+        """
+        async with self._tcp_relay_sem:
+            sid = await self._tunnel_open(cfg)
+            if not sid:
+                return False
+            log.info("TCP-relay session %s opened for %s:%d", sid, host, port)
+            sid_q = _urlquote(sid, safe="")
+            chunk_bytes = self._tcp_relay_chunk_bytes
+            poll_wait = self._tcp_relay_poll_wait
+            uploader_done = asyncio.Event()
+            stopped = asyncio.Event()
+
+            async def uploader():
+                try:
+                    while not stopped.is_set():
+                        try:
+                            chunk = await reader.read(chunk_bytes)
+                        except (ConnectionError, asyncio.CancelledError):
+                            break
+                        except Exception as e:
+                            log.debug("TCP-relay reader error: %s", e)
+                            break
+                        if not chunk:
+                            try:
+                                await self._tunnel_call(
+                                    cfg,
+                                    f"/io/{sid_q}?wait=0&upload_eof=1",
+                                    b"",
+                                )
+                            except Exception as e:
+                                log.debug("TCP-relay upload-eof failed: %s", e)
+                            break
+                        try:
+                            status, _, _ = await self._tunnel_call(
+                                cfg, f"/io/{sid_q}?wait=0", chunk,
+                            )
+                            if status == 410:
+                                break
+                            if status not in (200, 204):
+                                log.warning(
+                                    "TCP-relay upload status=%d sid=%s",
+                                    status, sid)
+                                break
+                        except Exception as e:
+                            log.warning("TCP-relay upload error: %s", e)
+                            break
+                finally:
+                    uploader_done.set()
+
+            async def downloader():
+                try:
+                    while not stopped.is_set():
+                        try:
+                            status, _, body = await self._tunnel_call(
+                                cfg, f"/io/{sid_q}?wait={int(poll_wait)}",
+                                b"",
+                            )
+                        except Exception as e:
+                            log.warning("TCP-relay download error: %s", e)
+                            break
+                        if body:
+                            try:
+                                writer.write(body)
+                                await writer.drain()
+                            except (ConnectionError, asyncio.CancelledError):
+                                break
+                            except Exception as e:
+                                log.debug("TCP-relay client write error: %s", e)
+                                break
+                        if status == 410:
+                            break
+                        if status not in (200, 204):
+                            log.warning(
+                                "TCP-relay download status=%d sid=%s",
+                                status, sid)
+                            break
+                        if uploader_done.is_set() and not body:
+                            break
+                finally:
+                    stopped.set()
+
+            up_task = asyncio.create_task(uploader())
+            dn_task = asyncio.create_task(downloader())
+            try:
+                await asyncio.wait(
+                    {up_task, dn_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                stopped.set()
+                for t in (up_task, dn_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(up_task, dn_task, return_exceptions=True)
+            finally:
+                await self._tunnel_close(cfg, sid)
+                try:
+                    if not writer.is_closing() and writer.can_write_eof():
+                        writer.write_eof()
+                except Exception:
+                    pass
+                log.info("TCP-relay session %s closed (%s:%d)", sid, host, port)
+            return True
 
     # ── SNI-rewrite tunnel ────────────────────────────────────────
 
